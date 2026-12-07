@@ -93,7 +93,56 @@ def create_trace_config():
             flush=True,
         )
 
+
     async def on_request_end(session, ctx, params):
+        if getattr(ctx, "skip_log", False):
+            return
+
+        response = params.response
+        headers = response.headers
+
+        if response.status == 429:
+            print(
+                f"[API LOGGER] RATE LIMITED: "
+                f"{ctx.method} {ctx.endpoint} | "
+                f"command={ctx.command} | "
+                f"retry_after={headers.get('Retry-After')} | "
+                f"scope={headers.get('X-RateLimit-Scope')} | "
+                f"global={headers.get('X-RateLimit-Global')}",
+                flush=True,
+            )
+
+        elapsed = int(
+            (time.perf_counter() - ctx.started_at) * 1000
+        )
+
+        scope = headers.get("X-RateLimit-Scope")
+        global_header = headers.get("X-RateLimit-Global")
+
+        record = {
+            "requested_at": datetime.now(
+                timezone.utc
+            ).isoformat(),
+            "command": ctx.command,
+            "method": ctx.method,
+            "endpoint": ctx.endpoint,
+            "status": response.status,
+            "elapsed_ms": elapsed,
+            "retry_after": _float_or_none(
+                headers.get("Retry-After")
+            ),
+            "attempt": 1,
+            "rate_limit_scope": scope,
+            "is_global": (
+                str(global_header).lower() == "true"
+                if global_header is not None
+                else scope == "global"
+            ),
+            "error": None,
+        }
+
+        _enqueue(record)
+
         if response.status == 429:
             print(
                 f"[API LOGGER] RATE LIMITED: "
