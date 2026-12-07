@@ -66,10 +66,26 @@ def create_trace_config():
     trace = aiohttp.TraceConfig()
 
     async def on_request_start(session, ctx, params):
+        if params.url.scheme in ("ws", "wss"):
+            ctx.skip_log = True
+            return
         ctx.started_at = time.perf_counter()
         ctx.command = _current_command.get()
         ctx.method = params.method
-        ctx.endpoint = str(params.url).split("?", 1)[0]
+        url = params.url
+        path_parts = url.path.split("/")
+
+        # DiscordのWebhookトークンを伏せる
+        if (
+            len(path_parts) >= 6
+            and path_parts[1:4] == ["api", "v10", "webhooks"]
+        ):
+            path_parts[5] = "[REDACTED]"
+
+        ctx.endpoint = (
+            f"{url.scheme}://{url.host}"
+            f"{'/'.join(path_parts)}"
+        )
 
         print(
             f"[API LOGGER] Discord request: "
@@ -78,6 +94,18 @@ def create_trace_config():
         )
 
     async def on_request_end(session, ctx, params):
+        if response.status == 429:
+            print(
+                f"[API LOGGER] RATE LIMITED: "
+                f"{ctx.method} {ctx.endpoint} | "
+                f"command={ctx.command} | "
+                f"retry_after={headers.get('Retry-After')} | "
+                f"scope={headers.get('X-RateLimit-Scope')} | "
+                f"global={headers.get('X-RateLimit-Global')}",
+                flush=True,
+            )
+        if getattr(ctx, "skip_log", False):
+            return
         response = params.response
         headers = response.headers
 

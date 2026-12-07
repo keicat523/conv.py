@@ -895,46 +895,61 @@ class Latex(commands.Cog):
         if Image is None or ImageChops is None:
             await ctx.reply("Pillow が必要です")
             return
-    
+
         tex_body = self._extract_tex_body(payload)
         if not tex_body:
             prompt = await ctx.reply("tex文を入力してください(xでキャンセル)")
             message = await self._wait_for_same_user_message(ctx, timeout=LATEX_EDIT_TIMEOUT)
-    
+
             if message is None:
                 await self._mark_menu_stopped(prompt)
                 return
-    
+
             if message.content.strip().lower() == "x":
                 await self._mark_menu_stopped(prompt)
                 return
-    
+
             tex_body = self._extract_tex_body(message.content)
-    
+
             if not tex_body:
                 await ctx.reply("texコードブロックがありません")
                 return
-    
-        status_message = await ctx.reply("画像を生成しています...")
+
+        is_slash = getattr(ctx, "is_slash", False)
+
+        status_message = None
+        if not is_slash:
+            status_message = await ctx.reply("画像を生成しています...")
+
         png_path = TEMP_LATEX_DIR / "image.png"
-    
+
         try:
             await self._render_mathjax_to_image(tex_body, png_path)
         except Exception as exc:
-            await status_message.edit(
-                content=f"画像化に失敗しました\n```text\n{self._format_error_tail(str(exc))}\n```"
+            error_message = (
+                f"画像化に失敗しました\n```text\n"
+                f"{self._format_error_tail(str(exc))}\n```"
             )
+
+            if is_slash:
+                await ctx._interaction.edit_original_response(
+                    content=error_message
+                )
+            else:
+                await status_message.edit(content=error_message)
             return
-    
-        if getattr(ctx, "is_slash", False):
-            await status_message.edit(
+
+        if is_slash:
+            await ctx._interaction.edit_original_response(
                 content="完了しました",
                 attachments=[discord.File(png_path)]
             )
         else:
-            await status_message.edit(content="完了しました")
-            await ctx.reply(file=discord.File(png_path))
-    
+            await status_message.edit(
+                content="完了しました",
+                attachments=[discord.File(png_path)]
+            )
+
         if png_path.exists():
             png_path.unlink()
 
@@ -1004,8 +1019,10 @@ class Latex(commands.Cog):
             await status_message.edit(content="pdf変換に失敗しました\n`main.pdf` が見つかりません")
             return
 
-        await status_message.edit(content="完了しました")
-        await ctx.reply(file=discord.File(pdf_path))
+        await status_message.edit(
+            content="完了しました",
+            attachments=[discord.File(pdf_path)]
+        )
 
     async def _latex_install(self, ctx: commands.Context, args: tuple[str, ...]) -> None:
         project_name = self._sanitize_project_name(" ".join(args)) if args else ""
