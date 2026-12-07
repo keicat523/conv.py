@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import tempfile
 import asyncio
+import sys
 
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
@@ -25,7 +26,14 @@ import admin_ids
 # =========================
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
+
 COGS_DIR = ROOT_DIR / "cogs"
+UTILS_DIR = ROOT_DIR / "utils"
+
+SYNC_DIRS = (
+    COGS_DIR,
+    UTILS_DIR,
+)
 
 GITHUB_API = "https://api.github.com"
 
@@ -62,7 +70,9 @@ def github_headers():
 
 async def fetch_github_files():
     """
-    GitHubのmainブランチからcogs以下のPythonファイルを取得する。
+    GitHubの指定ブランチからcogs/とutils/以下の
+    Pythonファイルを取得する。
+
     Git blob SHA-1も検証する。
     """
 
@@ -71,7 +81,6 @@ async def fetch_github_files():
     branch = os.environ["GITHUB_BRANCH"]
 
     headers = github_headers()
-
     timeout = aiohttp.ClientTimeout(total=120)
 
     async with aiohttp.ClientSession(
@@ -136,13 +145,15 @@ async def fetch_github_files():
             item for item in tree_data["tree"]
             if (
                 item.get("type") == "blob"
-                and item["path"].startswith("cogs/")
+                and item["path"].startswith(("cogs/", "utils/"))
                 and item["path"].endswith(".py")
             )
         ]
 
         if len(entries) > MAX_FILES:
-            raise ValueError("Cogのファイル数が上限を超えています")
+            raise ValueError(
+                "同期対象のファイル数が上限を超えています"
+            )
 
         total_size = 0
 
@@ -159,6 +170,7 @@ async def fetch_github_files():
                 pure_path.is_absolute()
                 or ".." in pure_path.parts
                 or len(pure_path.parts) < 2
+                or pure_path.parts[0] not in ("cogs", "utils")
             ):
                 raise ValueError(
                     f"不正なGitHubパス: {relative}"
@@ -173,7 +185,7 @@ async def fetch_github_files():
 
             if total_size > MAX_TOTAL_SIZE:
                 raise ValueError(
-                    "Cog全体のサイズが上限を超えています"
+                    "同期対象全体のサイズが上限を超えています"
                 )
 
             blob_url = (
@@ -232,23 +244,69 @@ async def fetch_github_files():
 # =========================
 
 def get_local_files() -> dict[str, Path]:
+    """
+    cogs/とutils/以下のPythonファイルを取得する。
+    """
+
     result = {}
 
-    for path in COGS_DIR.rglob("*.py"):
+    for base_dir in SYNC_DIRS:
 
-        if "__pycache__" in path.parts:
+        if not base_dir.exists():
             continue
 
-        relative = path.relative_to(ROOT_DIR).as_posix()
-        result[relative] = path
+        for path in base_dir.rglob("*.py"):
+
+            if "__pycache__" in path.parts:
+                continue
+
+            relative = path.relative_to(ROOT_DIR).as_posix()
+            result[relative] = path
 
     return result
 
 
+def resolve_sync_path(relative: str) -> Path:
+    """
+    同期対象として許可されたパスか検証する。
+    """
+
+    pure_path = PurePosixPath(relative)
+
+    if (
+        pure_path.is_absolute()
+        or ".." in pure_path.parts
+        or len(pure_path.parts) < 2
+        or pure_path.parts[0] not in ("cogs", "utils")
+        or pure_path.suffix != ".py"
+    ):
+        raise ValueError(
+            f"不正な同期パス: {relative}"
+        )
+
+    path = (
+        ROOT_DIR / Path(*pure_path.parts)
+    ).resolve()
+
+    for base_dir in SYNC_DIRS:
+
+        try:
+            path.relative_to(base_dir.resolve())
+            return path
+
+        except ValueError:
+            continue
+
+    raise ValueError(
+        f"同期対象外のパス: {relative}"
+    )
+
+
 def module_from_path(relative: str) -> str | None:
     """
-    PythonファイルのパスからExtension名を作る。
-    __init__.pyとアンダースコア始まりは除外。
+    CogのPythonファイルからExtension名を作る。
+
+    __init__.pyとアンダースコア始まりは除外する。
     """
 
     path = PurePosixPath(relative)
@@ -261,6 +319,207 @@ def module_from_path(relative: str) -> str | None:
 
     return ".".join(path.with_suffix("").parts)
 
+
+def utils_module_from_path(relative: str) -> str | None:
+    """
+    utilsのPythonファイルからモジュール名を作る。
+
+    __init__.pyはパッケージ名として扱う。
+    アンダースコア始まりのファイルも対象にする。
+    """
+
+    path = PurePosixPath(relative)
+
+    if not relative.startswith("utils/"):
+        return None
+
+    if path.name == "__init__.py":
+        parts = path.parts[:-1]
+    else:
+        parts = path.with_suffix("").parts
+
+    if not parts:
+        return None
+
+    return ".".join(parts)
+
+
+# =========================
+# Utils reload
+# =========================
+
+def get_loaded_utils():
+    """
+    sys.modulesに登録されているutilsモジュールを取得する。
+    """
+
+    result = {}
+
+    for name, module in list(sys.modules.items()):
+
+        if name != "utils" and not name.startswith("utils."):
+            continue
+
+        module_file = getattr(module, "__file__", None)
+
+        if not module_file:
+            continue
+
+        path = Path(module_file)
+
+        if path.suffix != ".py" or not path.exists():
+            continue
+
+        result[name] = module
+
+    return result
+
+
+def get_utils_dependencies(
+    name: str,
+    module,
+    loaded_names: set[str]
+) -> set[str]:
+    """
+    utilsモジュールのimport文を調べ、
+    他のutilsモジュールへの依存関係を取得する。
+    """
+
+    dependencies = set()
+
+    module_file = getattr(module, "__file__", None)
+
+    if not module_file:
+        return dependencies
+
+    try:
+        source = Path(module_file).read_text(
+            encoding="utf-8"
+        )
+
+        tree = ast.parse(source)
+
+    except Exception:
+        return dependencies
+
+    for node in ast.walk(tree):
+
+        # import utils.xxx
+        if isinstance(node, ast.Import):
+
+            for alias in node.names:
+
+                dependency = alias.name
+
+                if dependency in loaded_names:
+                    dependencies.add(dependency)
+
+        # from utils.xxx import ...
+        elif isinstance(node, ast.ImportFrom):
+
+            if node.level:
+
+                package = name.rpartition(".")[0]
+
+                for _ in range(node.level - 1):
+                    package = package.rpartition(".")[0]
+
+                base = ".".join(
+                    part
+                    for part in (package, node.module)
+                    if part
+                )
+
+            else:
+                base = node.module or ""
+
+            if base in loaded_names:
+                dependencies.add(base)
+
+            for alias in node.names:
+
+                dependency = (
+                    f"{base}.{alias.name}"
+                    if base
+                    else alias.name
+                )
+
+                if dependency in loaded_names:
+                    dependencies.add(dependency)
+
+    dependencies.discard(name)
+
+    return dependencies
+
+
+def reload_loaded_utils():
+    """
+    ロード済みutilsを依存先から順に再読み込みする。
+
+    未ロードのモジュールは無理にimportしない。
+    """
+
+    importlib.invalidate_caches()
+
+    modules = get_loaded_utils()
+    loaded_names = set(modules)
+
+    dependencies = {
+        name: get_utils_dependencies(
+            name,
+            module,
+            loaded_names
+        )
+        for name, module in modules.items()
+    }
+
+    ordered = []
+    visited = set()
+    visiting = set()
+
+    def visit(name):
+
+        if name in visited:
+            return
+
+        if name in visiting:
+            return
+
+        visiting.add(name)
+
+        for dependency in sorted(dependencies.get(name, ())):
+            visit(dependency)
+
+        visiting.remove(name)
+        visited.add(name)
+
+        ordered.append(name)
+
+    for name in sorted(modules):
+        visit(name)
+
+    for name in ordered:
+        importlib.reload(modules[name])
+
+
+def remove_utils_from_sys_modules(module_name: str):
+    """
+    削除されたutilsモジュールとその子モジュールを
+    sys.modulesから除去する。
+    """
+
+    for name in list(sys.modules):
+
+        if (
+            name == module_name
+            or name.startswith(module_name + ".")
+        ):
+            sys.modules.pop(name, None)
+
+
+# =========================
+# File operations
+# =========================
 
 def atomic_write(path: Path, content: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,6 +544,7 @@ def atomic_write(path: Path, content: bytes):
         temp_name = None
 
     finally:
+
         if temp_name and os.path.exists(temp_name):
             os.unlink(temp_name)
 
@@ -325,6 +585,7 @@ def build_embed(
     )
 
     def add_field(name, items):
+
         if not items:
             return
 
@@ -346,6 +607,7 @@ def build_embed(
     add_field("削除", deleted)
 
     if failed:
+
         lines = [
             f"`{name}`: {str(error)[:200]}"
             for name, error in failed.items()
@@ -358,12 +620,15 @@ def build_embed(
         )
 
     if slash_result is True:
+
         embed.add_field(
             name="Slash同期",
             value="✅ Discordへの同期完了",
             inline=False
         )
+
     elif slash_result is False:
+
         embed.add_field(
             name="Slash同期",
             value="❌ Discordへの同期失敗",
@@ -412,7 +677,8 @@ async def synchronize(bot):
         deleted_paths = local_paths - remote_paths
 
         updated_paths = {
-            path for path in remote_paths & local_paths
+            path
+            for path in remote_paths & local_paths
             if local_files[path].read_bytes() != remote_files[path]
         }
 
@@ -420,22 +686,42 @@ async def synchronize(bot):
         # 更新対象Extension
         # -------------------------
 
+        # CogのExtension
         added_modules = {
             module_from_path(path)
             for path in added_paths
+            if path.startswith("cogs/")
         } - {None}
 
         updated_modules = {
             module_from_path(path)
             for path in updated_paths
+            if path.startswith("cogs/")
         } - {None}
 
         deleted_modules = {
             module_from_path(path)
             for path in deleted_paths
+            if path.startswith("cogs/")
         } - {None}
 
-        # sync.py自身は実行中なのでリロードしない
+        # utilsに変更があるか
+        utils_changed = any(
+            path.startswith("utils/")
+            for path in (
+                added_paths
+                | updated_paths
+                | deleted_paths
+            )
+        )
+
+        # 削除されたutilsモジュール
+        deleted_utils_modules = {
+            utils_module_from_path(path)
+            for path in deleted_paths
+        } - {None}
+
+        # sync.py自身は実行中なのでExtensionの再読み込み対象外
         sync_module = "cogs.admin.sync"
 
         added_modules.discard(sync_module)
@@ -453,6 +739,13 @@ async def synchronize(bot):
             for path in local_files
         }
 
+        # utilsのsys.modules状態も保存
+        original_utils_modules = {
+            name: module
+            for name, module in sys.modules.items()
+            if name == "utils" or name.startswith("utils.")
+        }
+
         touched_modules = (
             added_modules
             | updated_modules
@@ -465,11 +758,7 @@ async def synchronize(bot):
 
         for relative, content in remote_files.items():
 
-            path = (
-                ROOT_DIR / Path(*PurePosixPath(relative).parts)
-            ).resolve()
-
-            path.relative_to(COGS_DIR.resolve())
+            path = resolve_sync_path(relative)
 
             compile(
                 content.decode("utf-8"),
@@ -485,11 +774,7 @@ async def synchronize(bot):
 
             for relative in sorted(added_paths | updated_paths):
 
-                path = (
-                    ROOT_DIR / Path(*PurePosixPath(relative).parts)
-                ).resolve()
-
-                path.relative_to(COGS_DIR.resolve())
+                path = resolve_sync_path(relative)
 
                 atomic_write(path, remote_files[relative])
                 invalidate_module_cache(path)
@@ -500,13 +785,25 @@ async def synchronize(bot):
 
             for relative in sorted(deleted_paths):
 
-                path = local_files[relative]
-                path.resolve().relative_to(COGS_DIR.resolve())
+                path = resolve_sync_path(relative)
 
                 if path.exists():
                     path.unlink()
 
                 invalidate_module_cache(path)
+
+            # -------------------------
+            # utilsの再読み込み
+            # -------------------------
+
+            if utils_changed:
+
+                # 削除されたutilsをsys.modulesから除去
+                for module in sorted(deleted_utils_modules):
+                    remove_utils_from_sys_modules(module)
+
+                # ロード済みutilsを依存先から再読み込み
+                reload_loaded_utils()
 
             # -------------------------
             # Extension操作
@@ -518,19 +815,39 @@ async def synchronize(bot):
                 if module in bot.extensions:
                     await bot.unload_extension(module)
 
+            if utils_changed:
+
+                # utils変更時はsync.py以外のロード済みCogを再読み込み
+                modules_to_reload = {
+                    module
+                    for module in bot.extensions
+                    if module.startswith("cogs.")
+                    and module != sync_module
+                    and module not in deleted_modules
+                }
+
+            else:
+
+                # utilsに変更がなければ更新されたCogだけ
+                modules_to_reload = updated_modules
+
             # 変更されたExtensionを再読み込み
-            for module in sorted(updated_modules):
+            for module in sorted(modules_to_reload):
 
                 if module not in bot.extensions:
                     continue
 
                 await bot.reload_extension(module)
 
+            # -------------------------
             # 新しいExtensionを読み込み
+            # -------------------------
+
             for module in sorted(added_modules):
 
                 if module in bot.extensions:
                     await bot.reload_extension(module)
+
                 else:
                     await bot.load_extension(module)
 
@@ -550,19 +867,23 @@ async def synchronize(bot):
 
             for relative, content in original_contents.items():
 
-                path = local_files[relative]
+                path = resolve_sync_path(relative)
 
-                if not path.exists() or path.read_bytes() != content:
+                if (
+                    not path.exists()
+                    or path.read_bytes() != content
+                ):
                     atomic_write(path, content)
 
                 invalidate_module_cache(path)
 
+            # -------------------------
             # 新規ファイルを削除
+            # -------------------------
+
             for relative in added_paths:
 
-                path = (
-                    ROOT_DIR / Path(*PurePosixPath(relative).parts)
-                ).resolve()
+                path = resolve_sync_path(relative)
 
                 if path.exists():
                     path.unlink()
@@ -570,30 +891,112 @@ async def synchronize(bot):
                 invalidate_module_cache(path)
 
             # -------------------------
-            # Extension状態の復元
+            # utilsの状態を復元
             # -------------------------
 
-            for module in sorted(touched_modules):
+            if utils_changed:
 
                 try:
-                    was_loaded = module in original_extensions
-                    is_loaded = module in bot.extensions
 
-                    if was_loaded and is_loaded:
-                        await bot.reload_extension(module)
+                    # 現在のutilsモジュールを除去
+                    for name in list(sys.modules):
 
-                    elif was_loaded and not is_loaded:
-                        await bot.load_extension(module)
+                        if (
+                            name == "utils"
+                            or name.startswith("utils.")
+                        ):
+                            sys.modules.pop(name, None)
 
-                    elif not was_loaded and is_loaded:
-                        await bot.unload_extension(module)
+                    # 元のモジュールをsys.modulesに戻す
+                    sys.modules.update(original_utils_modules)
+
+                    # 復元されたソースから再読み込み
+                    reload_loaded_utils()
 
                 except Exception as restore_error:
-                    failed[module] = (
-                        "復元失敗: "
+
+                    failed["utils復元"] = (
                         f"{type(restore_error).__name__}: "
                         f"{restore_error}"
                     )
+
+            # -------------------------
+            # Extension状態の復元
+            # -------------------------
+
+            if utils_changed:
+
+                # 元々ロードされていたExtensionを復元
+                for module in sorted(
+                    original_extensions - {sync_module}
+                ):
+
+                    try:
+
+                        if module in bot.extensions:
+                            await bot.reload_extension(module)
+
+                        else:
+                            await bot.load_extension(module)
+
+                    except Exception as restore_error:
+
+                        failed[module] = (
+                            "復元失敗: "
+                            f"{type(restore_error).__name__}: "
+                            f"{restore_error}"
+                        )
+
+                # 元々ロードされていなかったExtensionをアンロード
+                for module in sorted(
+                    set(bot.extensions) - original_extensions
+                ):
+
+                    if module == sync_module:
+                        continue
+
+                    try:
+                        await bot.unload_extension(module)
+
+                    except Exception as restore_error:
+
+                        failed[module] = (
+                            "復元失敗: "
+                            f"{type(restore_error).__name__}: "
+                            f"{restore_error}"
+                        )
+
+            else:
+
+                # utilsに変更がない場合は従来の復元処理
+                for module in sorted(touched_modules):
+
+                    try:
+
+                        was_loaded = (
+                            module in original_extensions
+                        )
+
+                        is_loaded = (
+                            module in bot.extensions
+                        )
+
+                        if was_loaded and is_loaded:
+                            await bot.reload_extension(module)
+
+                        elif was_loaded and not is_loaded:
+                            await bot.load_extension(module)
+
+                        elif not was_loaded and is_loaded:
+                            await bot.unload_extension(module)
+
+                    except Exception as restore_error:
+
+                        failed[module] = (
+                            "復元失敗: "
+                            f"{type(restore_error).__name__}: "
+                            f"{restore_error}"
+                        )
 
             raise
 
@@ -607,7 +1010,9 @@ async def synchronize(bot):
             await bot.tree.sync()
 
         except Exception as error:
+
             slash_result = False
+
             failed["Slash同期"] = (
                 f"{type(error).__name__}: {error}"
             )
@@ -682,7 +1087,7 @@ class Sync(commands.Cog):
 
     @app_commands.command(
         name="sync",
-        description="GitHubからCogを取得して同期します"
+        description="GitHubからCogとutilsを取得して同期します"
     )
     async def sync_slash(
         self,
@@ -690,10 +1095,12 @@ class Sync(commands.Cog):
     ):
 
         if not is_admin(interaction.user.id):
+
             await interaction.response.send_message(
                 "管理者専用コマンドです。",
                 ephemeral=True
             )
+
             return
 
         await interaction.response.defer(
